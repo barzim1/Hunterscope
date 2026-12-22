@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import stat
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
@@ -38,6 +39,12 @@ class LoadResult:
     skipped: int = 0
     sources: Counter[str] = field(default_factory=Counter)
     diagnostics: list[Diagnostic] = field(default_factory=list)
+
+
+@dataclass
+class _FileProblems:
+    count: int = 0
+    samples: list[str] = field(default_factory=list)
 
 
 def _describe(exc: Exception) -> str:
@@ -130,20 +137,33 @@ def load_events(paths: Iterable[Path], keep_raw: bool = False) -> LoadResult:
     A bad file or record never aborts the import: it is counted in `skipped` and explained in `diagnostics`.
     """
     result = LoadResult()
-    problems: dict[str, list[str]] = {}
+    problems: dict[str, _FileProblems] = {}
 
     def skip(path: str, reason: str, record: int | None = None) -> None:
         result.skipped += 1
         if len(result.diagnostics) < _MAX_DIAGNOSTICS:
             result.diagnostics.append(Diagnostic(path, reason, record))
-        where = "file" if record is None else f"record/line {record}"
-        problems.setdefault(path, []).append(f"{where}: {reason}")
+        found = problems.get(path)
+        if found is None:
+            found = problems[path] = _FileProblems()
+        found.count += 1
+        if len(found.samples) < _MAX_LOGGED_PER_FILE:
+            where = "file" if record is None else f"record/line {record}"
+            found.samples.append(f"{where}: {reason}")
 
-    def unreadable(path: str, exc: OSError) -> None:
+    def unreadable(path: str, exc: OSError | ValueError) -> None:
         skip(path, f"cannot read ({type(exc).__name__})")
 
     for path in expand_paths(paths, on_error=unreadable):
         name = str(path)
+        try:
+            mode = path.stat().st_mode
+        except (OSError, ValueError) as exc:
+            unreadable(name, exc)
+            continue
+        if not stat.S_ISREG(mode):
+            skip(name, "not a regular file")
+            continue
         if path.suffix.lower() == ".eml":
             try:
                 emails = parse_eml(path)
@@ -184,8 +204,9 @@ def load_events(paths: Iterable[Path], keep_raw: bool = False) -> LoadResult:
             result.sources[source] += 1
 
     for name, found in problems.items():
-        shown = "; ".join(found[:_MAX_LOGGED_PER_FILE])
-        more = f"; +{len(found) - _MAX_LOGGED_PER_FILE} more" if len(found) > _MAX_LOGGED_PER_FILE else ""
-        _log.warning("ingest: skipped %d item(s) in %r: %s%s", len(found), name, shown, more)
+        shown = "; ".join(found.samples)
+        remaining = found.count - len(found.samples)
+        more = f"; +{remaining} more" if remaining else ""
+        _log.warning("ingest: skipped %d item(s) in %r: %s%s", found.count, name, shown, more)
     result.events.sort(key=lambda e: e.ts)
     return result

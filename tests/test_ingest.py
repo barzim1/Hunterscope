@@ -1,6 +1,9 @@
+import errno
 import json
 import logging
 import os
+import stat
+from pathlib import Path
 
 import pytest
 
@@ -187,21 +190,51 @@ def test_diagnostics_and_log_never_contain_record_content(tmp_path, caplog):
     assert "x.ndjson" in caplog.text and "+2 more" in caplog.text
 
 
-def test_diagnostics_are_bounded(tmp_path):
-    p = tmp_path / "x.ndjson"
-    p.write_text("x\n" * 1500)
-    res = load_events([p])
-    assert res.skipped == 1500 and len(res.diagnostics) == 1000
+def test_diagnostics_and_log_samples_are_bounded(tmp_path, caplog):
+    paths = [tmp_path / "x.ndjson", tmp_path / "y.ndjson"]
+    for path, count in zip(paths, (1500, 7), strict=True):
+        path.write_text("x\n" * count)
+
+    res = load_events(paths)
+
+    assert res.skipped == 1507 and len(res.diagnostics) == 1000
+    assert [(d.path, d.record) for d in res.diagnostics] == [(str(paths[0]), n) for n in range(1, 1001)]
+    warnings = [record.getMessage() for record in caplog.records if record.name == "hunterscope.ingest.loader"]
+    assert warnings == [
+        f"ingest: skipped {count} item(s) in {str(path)!r}: record/line 1: invalid JSON; "
+        f"record/line 2: invalid JSON; record/line 3: invalid JSON; +{count - 3} more"
+        for path, count in zip(paths, (1500, 7), strict=True)
+    ]
 
 
 def test_overlapping_inputs_load_each_file_once(tmp_path, monkeypatch):
     sub = tmp_path / "sub"
     sub.mkdir()
     p = _write(sub / "a.ndjson", SIGNIN)
-    (tmp_path / "soft.ndjson").symlink_to(p)
-    os.link(p, tmp_path / "hard.ndjson")
     monkeypatch.chdir(tmp_path)
     res = load_events([p, p, sub, tmp_path, "sub/a.ndjson", "sub/../sub/a.ndjson"])
+    assert len(res.events) == 1 and res.skipped == 0
+
+
+@pytest.mark.parametrize("link_type", ["symlink", "hardlink"])
+def test_linked_inputs_load_each_file_once(tmp_path, link_type):
+    path = _write(tmp_path / "original.ndjson", SIGNIN)
+    link = tmp_path / "alias.ndjson"
+    try:
+        if link_type == "symlink":
+            link.symlink_to(path)
+        else:
+            link.hardlink_to(path)
+    except NotImplementedError as exc:
+        pytest.skip(f"{link_type} is unavailable: {exc}")
+    except OSError as exc:
+        if exc.errno not in {errno.EACCES, errno.EPERM, errno.ENOSYS, errno.ENOTSUP} and getattr(
+            exc, "winerror", None
+        ) not in {1, 50, 1314}:
+            raise
+        pytest.skip(f"cannot create {link_type} on this filesystem: {exc}")
+
+    res = load_events([path, link, tmp_path])
     assert len(res.events) == 1 and res.skipped == 0
 
 
@@ -212,7 +245,47 @@ def test_identical_copies_are_distinct_files(tmp_path):
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs POSIX FIFOs")
-def test_fifo_inside_directory_is_ignored(tmp_path):
-    os.mkfifo(tmp_path / "pipe.json")
+def test_fifo_inside_directory_is_ignored_and_direct_input_is_reported(tmp_path, monkeypatch):
+    fifo = tmp_path / "pipe.json"
+    os.mkfifo(fifo)
     p = _write(tmp_path / "a.ndjson", SIGNIN)
-    assert expand_paths([tmp_path]) == [p]  # checked without reading: opening a FIFO would hang the suite
+    assert expand_paths([tmp_path]) == [p]
+
+    open_path = Path.open
+
+    def guard_open(path, *args, **kwargs):
+        assert path != fifo, "opening a FIFO would block"
+        return open_path(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", guard_open)
+    res = load_events([fifo, tmp_path])
+    assert len(res.events) == 1 and res.skipped == 1
+    diagnostic, = res.diagnostics
+    assert (diagnostic.path, diagnostic.record, diagnostic.reason) == (str(fifo), None, "not a regular file")
+
+
+@pytest.mark.parametrize("suffix", [".json", ".eml"])
+@pytest.mark.parametrize("mode", [stat.S_IFIFO, stat.S_IFSOCK, stat.S_IFCHR, stat.S_IFBLK])
+def test_special_inputs_are_rejected_before_opening(tmp_path, monkeypatch, suffix, mode):
+    special = tmp_path / f"special{suffix}"
+    special.touch()
+    good = _write(tmp_path / "good.ndjson", SIGNIN)
+    stat_path = Path.stat
+    open_path = Path.open
+
+    def fake_stat(path, *args, **kwargs):
+        info = stat_path(path, *args, **kwargs)
+        if path == special:
+            return os.stat_result((mode, *info[1:]))
+        return info
+
+    def guard_open(path, *args, **kwargs):
+        assert path != special, "special input must not be opened"
+        return open_path(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", fake_stat)
+    monkeypatch.setattr(Path, "open", guard_open)
+    res = load_events([special, good])
+    assert len(res.events) == 1 and res.skipped == 1
+    diagnostic, = res.diagnostics
+    assert (diagnostic.path, diagnostic.record, diagnostic.reason) == (str(special), None, "not a regular file")

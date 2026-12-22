@@ -75,7 +75,7 @@ def test_cli_html_dossier_and_redaction(tmp_path):
     out = tmp_path / "r.html"
     r = runner.invoke(app, ["triage", "-i", str(SAMPLES), "-u", "jkowalski", "-f", "html", "--redact", "-o", str(out)])
     assert r.exit_code == 0
-    html = out.read_text()
+    html = out.read_text(encoding="utf-8")
     for secret in ("jkowalski", "contoso", "mail-drop.test"):
         assert secret not in html.lower()
     assert "USER_A" in html and "@media (prefers-color-scheme: dark)" in html    # redaction left the CSS intact
@@ -112,10 +112,10 @@ def test_cli_handover_html(tmp_path):
     runner.invoke(app, ["triage", "-i", str(SAMPLES), "-u", "jkowalski", "--save", *db])
     out = tmp_path / "h.html"
     r = runner.invoke(app, ["shift-summary", "-f", "html", "-o", str(out), *db])
-    assert r.exit_code == 0 and "Shift handover" in out.read_text()
+    assert r.exit_code == 0 and "Shift handover" in out.read_text(encoding="utf-8")
     red = tmp_path / "hr.html"
     runner.invoke(app, ["shift-summary", "-f", "html", "--redact", "-o", str(red), *db])
-    text = red.read_text()
+    text = red.read_text(encoding="utf-8")
     assert "jkowalski" not in text.lower() and "USER_A" in text and "@media" in text
 
 

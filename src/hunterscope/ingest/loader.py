@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
 from collections import Counter
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -15,78 +17,175 @@ from hunterscope.ingest.eml import parse_eml
 from hunterscope.ingest.parsers import PARSERS, detect_source, parse_windows
 from hunterscope.models import Event
 
+_log = logging.getLogger(__name__)
+
+_MAX_DIAGNOSTICS = 1000  # a file full of garbage must not exhaust memory; `skipped` still counts everything
+_MAX_LOGGED_PER_FILE = 3
+
+
+@dataclass(frozen=True)
+class Diagnostic:
+    """Why a file or record was skipped. Never carries any of its content."""
+
+    path: str
+    reason: str
+    record: int | None = None  # line number (NDJSON) or 1-based array index; None = the whole file
+
 
 @dataclass
 class LoadResult:
     events: list[Event] = field(default_factory=list)
     skipped: int = 0
     sources: Counter[str] = field(default_factory=Counter)
+    diagnostics: list[Diagnostic] = field(default_factory=list)
 
 
-def _iter_records(path: Path) -> Iterator[dict[str, Any] | None]:
-    """Yield records; `None` marks an unparseable line (counted as skipped)."""
-    text = path.read_text(encoding="utf-8-sig")
+def _describe(exc: Exception) -> str:
+    """Exception messages can quote record values, so only types and field names are reported."""
+    if isinstance(exc, ValidationError):
+        fields = sorted({str(err["loc"][0]) for err in exc.errors() if err["loc"]})
+        return f"invalid value in field(s): {', '.join(fields)}"
+    return f"parse error ({type(exc).__name__})"
+
+
+# (position, record, problem): exactly one of `record` / `problem` is set.
+_Item = tuple[int | None, dict[str, Any] | None, str | None]
+
+
+def _item(position: int, rec: Any) -> _Item:
+    if isinstance(rec, dict):
+        return position, rec, None
+    return position, None, "record is not a JSON object"
+
+
+def _iter_records(text: str) -> Iterator[_Item]:
+    """Yield the records of a JSON document (object, array, Graph envelope) or of NDJSON lines."""
     try:
         doc = json.loads(text)
-    except json.JSONDecodeError:
-        for line in text.splitlines():
+    except (ValueError, RecursionError):
+        # Not split with splitlines(): U+2028 and friends are legal inside JSON strings.
+        for number, line in enumerate(text.split("\n"), start=1):
             if not line.strip():
                 continue
             try:
                 rec = json.loads(line)
-            except json.JSONDecodeError:
-                yield None
+            except (ValueError, RecursionError):
+                yield number, None, "invalid JSON"
                 continue
-            yield rec if isinstance(rec, dict) else None
+            yield _item(number, rec)
         return
     if isinstance(doc, dict):
         # Graph API style envelope: {"value": [...]}
         doc = doc["value"] if isinstance(doc.get("value"), list) else [doc]
-    for rec in doc:
-        yield rec if isinstance(rec, dict) else None
+    if not isinstance(doc, list):
+        yield None, None, "unsupported JSON structure (expected an object or an array)"
+        return
+    for index, rec in enumerate(doc, start=1):
+        yield _item(index, rec)
 
 
 _SUFFIXES = {".json", ".ndjson", ".jsonl", ".eml"}
 
 
-def expand_paths(paths: Iterable[Path]) -> list[Path]:
-    """Directories are expanded (recursively) to the supported log/mail files they contain."""
-    out: list[Path] = []
+def _walk(root: Path, on_error: Callable[[str, OSError], None]) -> list[Path]:
+    """Supported files under `root`; unreadable directories are reported instead of silently dropped."""
+    found: list[Path] = []
+    for folder, _, names in os.walk(root, onerror=lambda exc: on_error(str(exc.filename), exc)):
+        for name in names:
+            path = Path(folder, name)
+            # exists-but-not-regular (FIFO, socket, device) would block or never end; broken links are kept
+            if path.suffix.lower() in _SUFFIXES and (path.is_file() or not os.path.exists(path)):
+                found.append(path)
+    return sorted(found)
+
+
+def _file_key(path: Path) -> tuple[object, ...]:
+    """Identity of the file itself, so relative/absolute spellings, symlinks and hard links collapse."""
+    try:
+        st = os.stat(path)
+    except (OSError, ValueError):
+        st = None
+    if st is not None and st.st_ino:
+        return st.st_dev, st.st_ino
+    return (os.path.normcase(os.path.realpath(path)),)
+
+
+def expand_paths(
+    paths: Iterable[Path], on_error: Callable[[str, OSError], None] = lambda path, exc: None
+) -> list[Path]:
+    """Directories are expanded (recursively) to the supported log/mail files they contain.
+
+    Each file is listed once, however many of the inputs lead to it.
+    """
+    out: dict[tuple[object, ...], Path] = {}
     for path in map(Path, paths):
-        if path.is_dir():
-            out.extend(sorted(p for p in path.rglob("*") if p.suffix.lower() in _SUFFIXES))
-        else:
-            out.append(path)
-    return out
+        for file in _walk(path, on_error) if os.path.isdir(path) else [path]:
+            out.setdefault(_file_key(file), file)
+    return list(out.values())
 
 
 def load_events(paths: Iterable[Path], keep_raw: bool = False) -> LoadResult:
-    """`keep_raw` retains each Windows record on its Event (needed by Sigma; costs memory on big exports)."""
+    """`keep_raw` retains each Windows record on its Event (needed by Sigma; costs memory on big exports).
+
+    A bad file or record never aborts the import: it is counted in `skipped` and explained in `diagnostics`.
+    """
     result = LoadResult()
-    for path in expand_paths(paths):
+    problems: dict[str, list[str]] = {}
+
+    def skip(path: str, reason: str, record: int | None = None) -> None:
+        result.skipped += 1
+        if len(result.diagnostics) < _MAX_DIAGNOSTICS:
+            result.diagnostics.append(Diagnostic(path, reason, record))
+        where = "file" if record is None else f"record/line {record}"
+        problems.setdefault(path, []).append(f"{where}: {reason}")
+
+    def unreadable(path: str, exc: OSError) -> None:
+        skip(path, f"cannot read ({type(exc).__name__})")
+
+    for path in expand_paths(paths, on_error=unreadable):
+        name = str(path)
         if path.suffix.lower() == ".eml":
             try:
                 emails = parse_eml(path)
-            except (OSError, ValueError, ValidationError):
-                result.skipped += 1
+            except OSError as exc:
+                unreadable(name, exc)
+                continue
+            except Exception as exc:  # the stdlib email parser raises many types on hostile input
+                skip(name, f"invalid e-mail ({type(exc).__name__})")
                 continue
             result.events.extend(emails)
             result.sources["email"] += len(emails)
             continue
-        for rec in _iter_records(path):
-            source = detect_source(rec) if rec else None
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+        except UnicodeError:
+            skip(name, "invalid encoding (expected UTF-8)")
+            continue
+        except OSError as exc:
+            unreadable(name, exc)
+            continue
+        for position, rec, problem in _iter_records(text):
+            if rec is None:
+                skip(name, problem or "invalid record", position)
+                continue
+            source = detect_source(rec)
             if source is None:
-                result.skipped += 1
+                skip(name, "unrecognized record type", position)
                 continue
             try:
                 if keep_raw and source == "windows":
                     event = parse_windows(rec, keep_raw=True)
                 else:
                     event = PARSERS[source](rec)
-            except (KeyError, ValueError, TypeError, ValidationError):
-                result.skipped += 1
+            except Exception as exc:  # one hostile record must not cost the analyst the rest
+                skip(name, f"{source}: {_describe(exc)}", position)
                 continue
             result.events.append(event)
             result.sources[source] += 1
+
+    for name, found in problems.items():
+        shown = "; ".join(found[:_MAX_LOGGED_PER_FILE])
+        more = f"; +{len(found) - _MAX_LOGGED_PER_FILE} more" if len(found) > _MAX_LOGGED_PER_FILE else ""
+        _log.warning("ingest: skipped %d item(s) in %r: %s%s", len(found), name, shown, more)
     result.events.sort(key=lambda e: e.ts)
     return result

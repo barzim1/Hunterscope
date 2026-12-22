@@ -1,6 +1,11 @@
 import json
+import logging
+import os
+
+import pytest
 
 from hunterscope.ingest import load_events
+from hunterscope.ingest.loader import expand_paths
 from hunterscope.models import host_key, user_key
 
 
@@ -70,3 +75,144 @@ def test_windows_timestamp_variants_across_exporters():
         rec = {"EventID": 1, key: value, "Hostname": "h", "CommandLine": "x"}
         assert detect_source(rec) == "windows"
         assert parse_windows(rec).ts.year == 2026
+
+
+SIGNIN = {"createdDateTime": "2026-03-01T10:00:00Z", "userPrincipalName": "a@contoso.com",
+          "ipAddress": "203.0.113.1", "status": {"errorCode": 0}}
+
+
+def _write(path, *records):
+    path.write_text("\n".join(json.dumps(r) for r in records), encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("status", [
+    None, {}, "0", [], {"errorCode": None}, {"errorCode": ""}, {"errorCode": "abc"}, {"errorCode": False},
+    {"errorCode": 0.7}, {"errorCode": -1}, {"errorCode": []}, {"errorCode": float("nan")},
+])
+def test_entra_without_usable_error_code_is_unknown_not_success(tmp_path, status):
+    res = load_events([_write(tmp_path / "e.ndjson", {**SIGNIN, "status": status})])
+    assert res.skipped == 0
+    event = res.events[0]
+    assert (event.outcome, event.error_code) == ("unknown", None)
+    assert "unknown" in event.detail["reason"]
+
+
+def test_entra_absent_status_is_unknown(tmp_path):
+    rec = {k: v for k, v in SIGNIN.items() if k != "status"}
+    assert load_events([_write(tmp_path / "e.ndjson", rec)]).events[0].outcome == "unknown"
+
+
+@pytest.mark.parametrize("code,outcome", [(0, "success"), ("0", "success"), (0.0, "success"),
+                                          (50126, "failure"), ("50126", "failure")])
+def test_entra_usable_error_codes(tmp_path, code, outcome):
+    res = load_events([_write(tmp_path / "e.ndjson", {**SIGNIN, "status": {"errorCode": code}})])
+    assert (res.events[0].outcome, res.events[0].error_code) == (outcome, int(code))
+
+
+def test_malformed_optional_objects_do_not_abort(tmp_path):
+    entra = {**SIGNIN, "location": "PL", "ipAddress": 5}
+    geo = {**SIGNIN, "location": {"countryOrRegion": "PL", "geoCoordinates": [1, 2]}}
+    ual = {"CreationTime": "2026-03-01T10:00:00", "Operation": "New-InboxRule", "ClientIP": ["x"],
+           "Parameters": ["x", None, {"Name": "Name", "Value": "r"}]}
+    res = load_events([_write(tmp_path / "e.ndjson", entra, geo, ual, {**ual, "Parameters": 5})])
+    assert len(res.events) == 4 and res.skipped == 0
+    assert [e.detail["params"] for e in res.events if e.source == "ual"] == [{"Name": "r"}, {}]
+
+
+@pytest.mark.parametrize("content", [
+    b"null", b"42", b"true", b'"text"', b"[null, 1, \"x\", [], {}]", b'{"value": null}', b"{broken",
+    b"\xff\xfe{\x00}\x00", b'{"a": "\xb3"}', b"[" * 100_000, b"9" * 5000,
+])
+def test_broken_file_does_not_stop_the_others(tmp_path, content):
+    (tmp_path / "a_bad.json").write_bytes(content)
+    _write(tmp_path / "b_good.ndjson", SIGNIN)
+    res = load_events([tmp_path])
+    assert len(res.events) == 1
+    assert res.skipped >= 1 and len(res.diagnostics) == res.skipped
+    assert all(d.path.endswith("a_bad.json") and d.reason for d in res.diagnostics)
+
+
+@pytest.mark.parametrize("bad", [
+    {**SIGNIN, "createdDateTime": "nope"},
+    {**SIGNIN, "createdDateTime": "0001-01-01T00:00:00+01:00"},
+    {**SIGNIN, "userPrincipalName": ["x"]},
+    {"EventID": float("inf"), "TimeCreated": "2026-03-01T10:00:00Z"},
+    {"EventID": 1, "TimeCreated": None},
+])
+def test_hostile_record_does_not_stop_the_file(tmp_path, bad):
+    res = load_events([_write(tmp_path / "x.ndjson", bad, SIGNIN)])
+    assert len(res.events) == 1 and res.skipped == 1
+    assert res.diagnostics[0].record == 1
+
+
+def test_unicode_line_separator_inside_ndjson_string(tmp_path):
+    line = json.dumps({**SIGNIN, "appDisplayName": "a\u2028b"}, ensure_ascii=False)
+    p = tmp_path / "x.ndjson"
+    p.write_text(line + "\r\n" + line + "\r\n", encoding="utf-8")
+    res = load_events([p])
+    assert len(res.events) == 2 and res.skipped == 0
+
+
+def test_unreadable_inputs_are_reported(tmp_path):
+    (tmp_path / "dir.json").mkdir()
+    _write(tmp_path / "dir.json" / "inner.ndjson", SIGNIN)
+    res = load_events([tmp_path, tmp_path / "missing.json", tmp_path / "missing.eml"])
+    assert len(res.events) == 1 and res.skipped == 2
+    assert all("cannot read" in d.reason for d in res.diagnostics)
+
+
+def test_broken_eml_does_not_stop_the_others(tmp_path):
+    (tmp_path / "a.eml").write_text("not an email")
+    _write(tmp_path / "b.ndjson", SIGNIN)
+    res = load_events([tmp_path])
+    assert len(res.events) == 1 and res.skipped == 1
+    assert res.diagnostics[0].reason.startswith("invalid e-mail")
+
+
+def test_diagnostics_and_log_never_contain_record_content(tmp_path, caplog):
+    secret = "S3CR3T-value"
+    p = tmp_path / "x.ndjson"
+    p.write_text("\n".join([
+        "{" + secret,
+        json.dumps({"foo": secret}),
+        json.dumps({**SIGNIN, "createdDateTime": secret}),
+        json.dumps({"EventID": secret, "TimeCreated": "2026-03-01T10:00:00Z"}),
+        json.dumps(secret),
+    ]))
+    with caplog.at_level(logging.WARNING):
+        res = load_events([p])
+    assert res.skipped == 5 and [d.record for d in res.diagnostics] == [1, 2, 3, 4, 5]
+    assert secret not in repr(res.diagnostics) and secret not in caplog.text
+    assert "x.ndjson" in caplog.text and "+2 more" in caplog.text
+
+
+def test_diagnostics_are_bounded(tmp_path):
+    p = tmp_path / "x.ndjson"
+    p.write_text("x\n" * 1500)
+    res = load_events([p])
+    assert res.skipped == 1500 and len(res.diagnostics) == 1000
+
+
+def test_overlapping_inputs_load_each_file_once(tmp_path, monkeypatch):
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    p = _write(sub / "a.ndjson", SIGNIN)
+    (tmp_path / "soft.ndjson").symlink_to(p)
+    os.link(p, tmp_path / "hard.ndjson")
+    monkeypatch.chdir(tmp_path)
+    res = load_events([p, p, sub, tmp_path, "sub/a.ndjson", "sub/../sub/a.ndjson"])
+    assert len(res.events) == 1 and res.skipped == 0
+
+
+def test_identical_copies_are_distinct_files(tmp_path):
+    _write(tmp_path / "a.ndjson", SIGNIN)
+    _write(tmp_path / "b.ndjson", SIGNIN)
+    assert len(load_events([tmp_path]).events) == 2
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs POSIX FIFOs")
+def test_fifo_inside_directory_is_ignored(tmp_path):
+    os.mkfifo(tmp_path / "pipe.json")
+    p = _write(tmp_path / "a.ndjson", SIGNIN)
+    assert expand_paths([tmp_path]) == [p]  # checked without reading: opening a FIFO would hang the suite

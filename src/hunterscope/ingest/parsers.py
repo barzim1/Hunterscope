@@ -20,8 +20,13 @@ _ENTRA_REASONS = {
 }
 
 
-def _clean_ip(value: str | None) -> str | None:
-    if not value:
+def _as_dict(value: Any) -> dict[str, Any]:
+    """Optional nested objects: a wrong type only loses the enrichment, not the record."""
+    return value if isinstance(value, dict) else {}
+
+
+def _clean_ip(value: Any) -> str | None:
+    if not isinstance(value, str) or not value:
         return None
     value = value.strip()
     if value in {"-", ""}:
@@ -33,17 +38,40 @@ def _clean_ip(value: str | None) -> str | None:
     return value
 
 
+def _entra_error_code(value: Any) -> int | None:
+    """Non-negative integer (also as a digit string or integral float), else None."""
+    if isinstance(value, bool):  # bool is an int subclass: False would read as 0 = success
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float):
+        return int(value) if value >= 0 and value.is_integer() else None
+    if isinstance(value, str):
+        value = value.strip()
+        if value.isascii() and value.isdigit() and len(value) <= 10:
+            return int(value)
+    return None
+
+
 def parse_entra(rec: dict[str, Any]) -> Event:
-    """Entra ID sign-in log (Microsoft Graph `signIn` resource shape)."""
-    status = rec.get("status") or {}
-    code = int(status.get("errorCode", 0))
-    loc = rec.get("location") or {}
-    geo = loc.get("geoCoordinates") or {}
+    """Entra ID sign-in log (Microsoft Graph `signIn` resource shape).
+
+    `status.errorCode` 0 means success and any other code a failed sign-in. A missing or malformed
+    code says nothing about the result, so the outcome is `unknown` (never `success`).
+    """
+    status = _as_dict(rec.get("status"))
+    code = _entra_error_code(status.get("errorCode"))
+    if code is None:
+        outcome, default_reason = "unknown", "Result unknown: errorCode missing or invalid"
+    else:
+        outcome, default_reason = "success" if code == 0 else "failure", _ENTRA_REASONS.get(code)
+    loc = _as_dict(rec.get("location"))
+    geo = _as_dict(loc.get("geoCoordinates"))
     return Event(
         ts=rec["createdDateTime"],
         source="entra",
         action="signin",
-        outcome="success" if code == 0 else "failure",
+        outcome=outcome,
         user=rec.get("userPrincipalName"),
         ip=_clean_ip(rec.get("ipAddress")),
         app=rec.get("appDisplayName"),
@@ -54,7 +82,7 @@ def parse_entra(rec: dict[str, Any]) -> Event:
         error_code=code,
         detail={
             "client_app": rec.get("clientAppUsed"),
-            "reason": status.get("failureReason") or _ENTRA_REASONS.get(code),
+            "reason": status.get("failureReason") or default_reason,
         },
     )
 
@@ -62,7 +90,10 @@ def parse_entra(rec: dict[str, Any]) -> Event:
 def parse_ual(rec: dict[str, Any]) -> Event:
     """Microsoft 365 Unified Audit Log record."""
     params: dict[str, str] = {}
-    for p in rec.get("Parameters") or []:
+    raw_params = rec.get("Parameters")
+    for p in raw_params if isinstance(raw_params, list) else []:
+        if not isinstance(p, dict):
+            continue
         params[str(p.get("Name"))] = str(p.get("Value", ""))
     status = str(rec.get("ResultStatus", "")).lower()
     outcome = "success" if status in {"true", "succeeded", "success"} else (

@@ -1,3 +1,3 @@
-from hunterscope.ingest.loader import LoadResult, load_events
+from hunterscope.ingest.loader import Diagnostic, LoadResult, load_events
 
-__all__ = ["LoadResult", "load_events"]
+__all__ = ["Diagnostic", "LoadResult", "load_events"]

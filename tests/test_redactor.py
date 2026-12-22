@@ -182,6 +182,21 @@ def test_normalize_ip(raw, expected):
     assert (parse_ip(raw) is not None) == (expected is not None)
 
 
+@pytest.mark.parametrize("raw", [
+    "9" * 5000 + ".1.1.1",
+    "0" * 5000 + "1.1.1.1",
+    "1." + "0" * 5000 + ".1.1",
+    "0001.0002.0003.0004",
+    "1234.1.1.1",
+    "1.2.3",
+    "1.2.3.4.5",
+])
+def test_parse_ip_rejects_overlong_and_malformed_ipv4_without_error(raw):
+    assert parse_ip(raw) is None
+    assert normalize_ip(raw) is None
+    assert not is_internal(raw)
+
+
 # ----------------------------------------------------------------- IPv6 & canonical redaction
 
 

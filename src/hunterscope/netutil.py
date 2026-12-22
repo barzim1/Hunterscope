@@ -57,11 +57,12 @@ def parse_ip(ip: str) -> IPAddress | None:
             s = addr_part
     else:
         parts = s.split(".")
-        if len(parts) == 4 and all(p.isascii() and p.isdigit() for p in parts):
-            nums = [int(p) for p in parts]
-            if any(n > 255 for n in nums):
-                return None
-            s = ".".join(str(n) for n in nums)
+        if len(parts) != 4 or not all(p.isascii() and p.isdigit() and len(p) <= 3 for p in parts):
+            return None
+        nums = [int(p) for p in parts]
+        if any(n > 255 for n in nums):
+            return None
+        s = ".".join(str(n) for n in nums)
     try:
         addr = ipaddress.ip_address(s)
     except ValueError:

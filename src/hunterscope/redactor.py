@@ -14,7 +14,7 @@ from collections import defaultdict
 from hashlib import sha256
 from typing import Any
 
-from hunterscope.netutil import is_internal
+from hunterscope.netutil import DEFAULT_INTERNAL_NETS, IPNetwork, is_internal, parse_ip, parse_networks
 
 _PREFIX = {
     "user": "USER",
@@ -26,7 +26,70 @@ _PREFIX = {
     "domain": "INTERNAL_DOMAIN",
 }
 _PESEL_WEIGHTS = (1, 3, 7, 9, 1, 3, 7, 9, 1, 3)
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+_H = r"[0-9A-Fa-f]{1,4}"
+_C = r"(?:\[:\]|:)"
+_CC = r"(?:\[::\]|::|\[:\]\[:\])"
 _IPV4 = r"\d{1,3}(?:\[\.\]|\.)\d{1,3}(?:\[\.\]|\.)\d{1,3}(?:\[\.\]|\.)\d{1,3}"
+_ZONE = r"(?:%[A-Za-z0-9._-]+)?"
+
+
+def _build_ipv6_pattern() -> str:
+    """RFC 3986-shaped IPv6 regex with defanging (`[:]`, `[::]`, `[.]`) and zone IDs."""
+    # Exact hextet counts prevent matching overlong strings like `1:2:3:4:5:6:7:8:9`.
+    # Ordered from most specific to least specific so full/embedded forms win first.
+    alts: list[str] = [
+        rf"(?:{_H}{_C}){{6}}{_IPV4}",
+    ]
+    for left in range(5, 0, -1):
+        head = rf"(?:{_H}{_C}){{{left - 1}}}{_H}"
+        rem = 5 - left
+        tail = rf"(?:{_H}{_C}){{0,{rem}}}" if rem > 0 else ""
+        alts.append(rf"{head}{_CC}{tail}{_IPV4}")
+    alts.append(rf"{_CC}(?:{_H}{_C}){{0,5}}{_IPV4}")
+    alts.append(rf"(?:{_H}{_C}){{7}}{_H}")
+    for left in range(6, 0, -1):
+        head = rf"(?:{_H}{_C}){{{left - 1}}}{_H}"
+        rem = 7 - left
+        tail = _H if rem == 1 else rf"(?:{_H}{_C}){{0,{rem - 1}}}{_H}"
+        alts.append(rf"{head}{_CC}{tail}")
+    alts.append(rf"{_CC}(?:{_H}{_C}){{0,6}}{_H}")
+    alts.append(rf"(?:{_H}{_C}){{0,6}}{_H}{_CC}")
+    body = "|".join(alts)
+    # Match bare unspecified `::` separately with stricter boundaries so C++/Rust scopes
+    # (`std::foo`) and outer brackets (`[::]`) stay intact.
+    return (
+        rf"(?:(?<![A-Za-z0-9])(?:{body}){_ZONE}(?![A-Za-z0-9]|\.[0-9]|:[0-9A-Za-z:]|:\[)"
+        rf"|(?<![A-Za-z0-9_:])(?:\[:\]\[:\]|::)(?![A-Za-z0-9_:]))"
+    )
+
+
+_IPV6 = _build_ipv6_pattern()
+
+
+def _preceded_by_ipv6_group(text: str, pos: int) -> bool:
+    """True when text[:pos] ends with ':' (or '[:]') right after a 1-4 hex-digit segment."""
+    end = pos
+    saw_sep = False
+    while end > 0:
+        if text.endswith("[::]", 0, end):
+            end -= 4
+            saw_sep = True
+        elif text.endswith("[:]", 0, end):
+            end -= 3
+            saw_sep = True
+        elif text[end - 1] == ":":
+            end -= 1
+            saw_sep = True
+        else:
+            break
+    if not saw_sep:
+        return False
+    start = end
+    while start > 0 and text[start - 1].isalnum():
+        start -= 1
+    token = text[start:end]
+    return bool(token) and len(token) <= 4 and all(c in _HEX_CHARS for c in token)
 
 
 def valid_pesel(value: str) -> bool:
@@ -58,7 +121,7 @@ class Redactor:
         self.key = key
         self._maps: dict[str, dict[str, str]] = defaultdict(dict)
         self._originals: dict[str, str] = {}
-        self._nets: list[str] = cfg["internal_networks"]
+        self._nets: tuple[IPNetwork, ...] = parse_networks(cfg.get("internal_networks", DEFAULT_INTERNAL_NETS))
         self._domains = [d.lower() for d in cfg["internal_domains"]]
         self._extra = cfg.get("extra_patterns", [])
         self._regex = self._build(known_users or [], known_hosts or [])
@@ -69,6 +132,7 @@ class Redactor:
             nb = "|".join(re.escape(d) for d in self.cfg["netbios_domains"])
             parts.append(rf"(?P<ntuser>\b(?:{nb})\\[A-Za-z0-9._\-$]+)")
         parts.append(r"(?P<pesel>(?<!\d)\d{11}(?!\d))")
+        parts.append(rf"(?P<ipv6>{_IPV6})")
         parts.append(rf"(?P<ip>(?<![\d.])(?:{_IPV4})(?!\d|\.\d))")
         dom_alt = "|".join(re.escape(d) for d in sorted(self._domains, key=len, reverse=True))
         if hosts:
@@ -98,6 +162,15 @@ class Redactor:
             self._originals[known[norm]] = value
         return known[norm]
 
+    def _replace_ip(self, text: str) -> str:
+        addr = parse_ip(text)
+        if addr is None:
+            return text
+        canonical = str(addr)
+        if is_internal(canonical, self._nets):
+            return self._label("internal_ip", canonical)
+        return text if self.cfg.get("keep_public_ips") else self._label("ip", canonical)
+
     def _replace(self, m: re.Match[str]) -> str:
         text, kind = m.group(0), m.lastgroup or ""
         if kind == "email":
@@ -112,13 +185,14 @@ class Redactor:
             return self._label("user", text.split("\\", 1)[1])
         if kind == "pesel":
             return self._label("pesel", text) if valid_pesel(text) else text
-        if kind == "ip":
-            ip = text.replace("[.]", ".")
-            if any(int(o) > 255 for o in ip.split(".")):
+        if kind == "ipv6":
+            if _preceded_by_ipv6_group(m.string, m.start()):
                 return text
-            if is_internal(ip, self._nets):
-                return self._label("internal_ip", ip)
-            return text if self.cfg.get("keep_public_ips") else self._label("ip", ip)
+            if text.endswith(("::", "[::]", "[:][:]")) and m.end() < len(m.string) and m.string[m.end()] == ":":
+                return text
+            return self._replace_ip(text)
+        if kind == "ip":
+            return self._replace_ip(text)
         if kind == "host":
             return self._label("host", text.split(".")[0])
         if kind == "domain":

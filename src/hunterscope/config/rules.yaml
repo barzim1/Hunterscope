@@ -1,4 +1,9 @@
 # Detection thresholds, weights and MITRE mapping. Override any key with --config.
+identity:                      # explicit identity normalization & alias mappings (empty by default)
+  domain_aliases: {}           # e.g. {"CONTOSO": "contoso.com"}
+  user_aliases: {}             # e.g. {"CONTOSO\\jkowalski": "jkowalski@contoso.com"}
+  host_aliases: {}             # e.g. {"srv-db01": "srv-db01.contoso.com"}
+
 scoring:
   repeat_factor: 0.25        # 2nd+ hit of the same rule adds weight * repeat_factor
   rule_cap_multiplier: 2.0   # one noisy rule can never contribute more than weight * 2

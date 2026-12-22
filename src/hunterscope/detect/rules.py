@@ -14,18 +14,29 @@ from datetime import timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from hunterscope.models import Event, Finding, user_key
+from hunterscope.identity import IdentityResolver
+from hunterscope.models import Event, Finding
 
-RuleFn = Callable[[list[Event], dict[str, Any], str], list[Finding]]
+RuleFn = Callable[[list[Event], dict[str, Any], str, IdentityResolver], list[Finding]]
 RULES: dict[str, RuleFn] = {}
 
 # Baseline rules compare the window with the same account's earlier history.
-BaselineRuleFn = Callable[[list[Event], list[Event], dict[str, Any], str], list[Finding]]
+BaselineRuleFn = Callable[[list[Event], list[Event], dict[str, Any], str, IdentityResolver], list[Finding]]
 BASELINE_RULES: dict[str, BaselineRuleFn] = {}
 
 # Cross-entity rules see the target's events AND events of other accounts that share an IP with it.
-CrossRuleFn = Callable[[list[Event], list[Event], dict[str, Any], str], list[Finding]]
+CrossRuleFn = Callable[[list[Event], list[Event], dict[str, Any], str, IdentityResolver], list[Finding]]
 CROSS_RULES: dict[str, CrossRuleFn] = {}
+
+
+def _qualified_user_key(resolver: IdentityResolver, value: str | None) -> str | None:
+    ident = resolver.resolve_user(value)
+    return ident.key if ident.is_qualified else None
+
+
+def _host_group_key(resolver: IdentityResolver, event: Event) -> str:
+    ident = resolver.resolve_host(event.host)
+    return ident.key if ident.key is not None else f"unkeyed:{id(event)}"
 
 CRED_FAILURE_CODES = {50126}
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
@@ -91,14 +102,19 @@ def _is_cred_failure(e: Event) -> bool:
 
 
 @rule("failures_then_success")
-def failures_then_success(events: list[Event], cfg: dict[str, Any], rid: str) -> list[Finding]:
+def failures_then_success(
+    events: list[Event], cfg: dict[str, Any], rid: str, resolver: IdentityResolver
+) -> list[Finding]:
     window = timedelta(minutes=cfg["window_minutes"])
     recent: dict[tuple[str, str | None], list[Event]] = defaultdict(list)
     out: list[Finding] = []
     for e in events:
         if not _is_auth(e):
             continue
-        key = (user_key(e.user), e.ip)
+        ukey = _qualified_user_key(resolver, e.user)
+        if ukey is None:
+            continue
+        key = (ukey, e.ip)
         if _is_cred_failure(e):
             recent[key].append(e)
         elif e.outcome == "success":
@@ -126,13 +142,19 @@ def _property(e: Event, name: str) -> str | None:
     return str(value).strip() if value else None
 
 
-def _is_success_signin(e: Event) -> bool:
-    return e.source == "entra" and e.action == "signin" and e.outcome == "success" and bool(user_key(e.user))
+def _is_success_signin(e: Event, resolver: IdentityResolver) -> str | None:
+    if e.source != "entra" or e.action != "signin" or e.outcome != "success":
+        return None
+    return _qualified_user_key(resolver, e.user)
 
 
 @baseline_rule("new_sign_in_properties")
 def new_sign_in_properties(
-    events: list[Event], history: list[Event], cfg: dict[str, Any], rid: str
+    events: list[Event],
+    history: list[Event],
+    cfg: dict[str, Any],
+    rid: str,
+    resolver: IdentityResolver,
 ) -> list[Finding]:
     """A successful sign-in with a country / client / application this account has not shown before.
 
@@ -143,12 +165,14 @@ def new_sign_in_properties(
     lookback = timedelta(days=cfg["lookback_days"])
     current: dict[str, list[Event]] = defaultdict(list)
     for e in events:
-        if _is_success_signin(e):
-            current[user_key(e.user)].append(e)
+        ukey = _is_success_signin(e, resolver)
+        if ukey is not None:
+            current[ukey].append(e)
     past: dict[str, list[Event]] = defaultdict(list)
     for e in history:
-        if _is_success_signin(e):
-            past[user_key(e.user)].append(e)
+        ukey = _is_success_signin(e, resolver)
+        if ukey is not None:
+            past[ukey].append(e)
 
     out: list[Finding] = []
     for user, window in current.items():
@@ -195,36 +219,44 @@ def new_sign_in_properties(
 
 @cross_rule("password_spray_ip")
 def password_spray_ip(
-    events: list[Event], context: list[Event], cfg: dict[str, Any], rid: str
+    events: list[Event],
+    context: list[Event],
+    cfg: dict[str, Any],
+    rid: str,
+    resolver: IdentityResolver,
 ) -> list[Finding]:
     """One IP, many accounts, few attempts each. `failures_then_success` is keyed by (user, ip) and so
     cannot see this: a real spray tries one password per account precisely to stay under per-user limits."""
     window = timedelta(minutes=cfg["window_minutes"])
     ignored = set(cfg.get("ignore_ips", []))
     seen: set[int] = set()
-    pool: list[Event] = []
+    pool: list[tuple[Event, str]] = []
     for e in sorted([*events, *context], key=lambda x: x.ts):
-        if id(e) not in seen and e.ip and e.ip not in ignored and user_key(e.user):
-            seen.add(id(e))
-            pool.append(e)
+        if id(e) in seen or not e.ip or e.ip in ignored:
+            continue
+        ukey = _qualified_user_key(resolver, e.user)
+        if ukey is None:
+            continue
+        seen.add(id(e))
+        pool.append((e, ukey))
 
-    failures: dict[str, list[Event]] = defaultdict(list)
-    successes: dict[str, list[Event]] = defaultdict(list)
-    for e in pool:
+    failures: dict[str, list[tuple[Event, str]]] = defaultdict(list)
+    successes: dict[str, list[tuple[Event, str]]] = defaultdict(list)
+    for e, ukey in pool:
         if _is_cred_failure(e):
-            failures[str(e.ip)].append(e)
+            failures[str(e.ip)].append((e, ukey))
         elif _is_auth(e) and e.outcome == "success":
-            successes[str(e.ip)].append(e)
+            successes[str(e.ip)].append((e, ukey))
 
     out: list[Finding] = []
     for ip, fails in failures.items():
         counts: Counter[str] = Counter()
         lo = 0
         best = (0, 0, 0)  # distinct accounts, window start, window end (inclusive)
-        for hi, e in enumerate(fails):
-            counts[user_key(e.user)] += 1
-            while e.ts - fails[lo].ts > window:
-                gone = user_key(fails[lo].user)
+        for hi, (e, ukey) in enumerate(fails):
+            counts[ukey] += 1
+            while e.ts - fails[lo][0].ts > window:
+                gone = fails[lo][1]
                 counts[gone] -= 1
                 if not counts[gone]:
                     del counts[gone]
@@ -239,21 +271,23 @@ def password_spray_ip(
         burst = fails[first : last + 1]
         if len(burst) / accounts > cfg["max_attempts_per_account"]:
             continue  # many tries per account is brute force, handled per user
-        targeted = {user_key(f.user) for f in burst}
-        signed_in = [
-            s for s in successes.get(ip, [])
-            if burst[0].ts <= s.ts <= burst[-1].ts + window and user_key(s.user) in targeted
+        targeted = {ukey for _, ukey in burst}
+        burst_events = [e for e, _ in burst]
+        signed_in_pairs = [
+            (s, ukey) for s, ukey in successes.get(ip, [])
+            if burst_events[0].ts <= s.ts <= burst_events[-1].ts + window and ukey in targeted
         ]
+        signed_in = [s for s, _ in signed_in_pairs]
         title = f"Password spraying from {ip}: {accounts} accounts targeted"
         desc = (f"{len(burst)} failed credential attempts against {accounts} different accounts from {ip} "
                 f"within {cfg['window_minutes']} min ({len(burst) / accounts:.1f} per account).")
         if signed_in:
             names = ", ".join(sorted({str(s.user) for s in signed_in}))
-            title += f", {len({user_key(s.user) for s in signed_in})} signed in afterwards"
+            title += f", {len({ukey for _, ukey in signed_in_pairs})} signed in afterwards"
             desc += f" Successful sign-in from the same IP: {names}."
         out.append(
             _finding(
-                rid, cfg, title, desc, [*burst, *signed_in],
+                rid, cfg, title, desc, [*burst_events, *signed_in],
                 iocs=[("ip", ip), *(("account", str(s.user)) for s in signed_in)],
                 severity="high" if signed_in else "medium",
                 weight=cfg["weight_signed_in"] if signed_in else None,
@@ -263,7 +297,7 @@ def password_spray_ip(
 
 
 @rule("mfa_fatigue")
-def mfa_fatigue(events: list[Event], cfg: dict[str, Any], rid: str) -> list[Finding]:
+def mfa_fatigue(events: list[Event], cfg: dict[str, Any], rid: str, resolver: IdentityResolver) -> list[Finding]:
     window = timedelta(minutes=cfg["window_minutes"])
     codes = set(cfg["error_codes"])
     pending: dict[str, list[Event]] = defaultdict(list)
@@ -271,7 +305,9 @@ def mfa_fatigue(events: list[Event], cfg: dict[str, Any], rid: str) -> list[Find
     for e in events:
         if e.source != "entra":
             continue
-        key = user_key(e.user)
+        key = _qualified_user_key(resolver, e.user)
+        if key is None:
+            continue
         if e.outcome == "failure" and e.error_code in codes:
             pending[key].append(e)
         elif e.outcome == "success":
@@ -299,13 +335,17 @@ def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
 
 
 @rule("impossible_travel")
-def impossible_travel(events: list[Event], cfg: dict[str, Any], rid: str) -> list[Finding]:
+def impossible_travel(
+    events: list[Event], cfg: dict[str, Any], rid: str, resolver: IdentityResolver
+) -> list[Finding]:
     last: dict[str, Event] = {}
     out: list[Finding] = []
     for e in events:
         if e.source != "entra" or e.outcome != "success" or e.lat is None or e.lon is None:
             continue
-        key = user_key(e.user)
+        key = _qualified_user_key(resolver, e.user)
+        if key is None:
+            continue
         prev = last.get(key)
         last[key] = e
         if prev is None or prev.lat is None or prev.lon is None:
@@ -329,7 +369,7 @@ def impossible_travel(events: list[Event], cfg: dict[str, Any], rid: str) -> lis
 
 
 @rule("off_hours_login")
-def off_hours_login(events: list[Event], cfg: dict[str, Any], rid: str) -> list[Finding]:
+def off_hours_login(events: list[Event], cfg: dict[str, Any], rid: str, resolver: IdentityResolver) -> list[Finding]:
     tz = ZoneInfo(cfg["timezone"])
     hits: list[Event] = []
     for e in events:
@@ -358,7 +398,9 @@ _KEYWORD_KEYS = ("SubjectContainsWords", "BodyContainsWords", "SubjectOrBodyCont
 
 
 @rule("suspicious_inbox_rule")
-def suspicious_inbox_rule(events: list[Event], cfg: dict[str, Any], rid: str) -> list[Finding]:
+def suspicious_inbox_rule(
+    events: list[Event], cfg: dict[str, Any], rid: str, resolver: IdentityResolver
+) -> list[Finding]:
     internal = {d.lower() for d in cfg["internal_domains"]}
     folders = {f.lower() for f in cfg["suspicious_folders"]}
     keywords = [k.lower() for k in cfg["keywords"]]
@@ -401,7 +443,7 @@ def suspicious_inbox_rule(events: list[Event], cfg: dict[str, Any], rid: str) ->
 
 
 @rule("oauth_consent")
-def oauth_consent(events: list[Event], cfg: dict[str, Any], rid: str) -> list[Finding]:
+def oauth_consent(events: list[Event], cfg: dict[str, Any], rid: str, resolver: IdentityResolver) -> list[Finding]:
     risky = {s.lower() for s in cfg["risky_scopes"]}
     out: list[Finding] = []
     for e in events:
@@ -426,7 +468,7 @@ def oauth_consent(events: list[Event], cfg: dict[str, Any], rid: str) -> list[Fi
 
 
 @rule("lotl_commandline")
-def lotl_commandline(events: list[Event], cfg: dict[str, Any], rid: str) -> list[Finding]:
+def lotl_commandline(events: list[Event], cfg: dict[str, Any], rid: str, resolver: IdentityResolver) -> list[Finding]:
     patterns = [(p, re.compile(p["regex"])) for p in cfg["patterns"]]
     out: list[Finding] = []
     for e in events:
@@ -448,7 +490,7 @@ def lotl_commandline(events: list[Event], cfg: dict[str, Any], rid: str) -> list
 
 
 @rule("lsass_access")
-def lsass_access(events: list[Event], cfg: dict[str, Any], rid: str) -> list[Finding]:
+def lsass_access(events: list[Event], cfg: dict[str, Any], rid: str, resolver: IdentityResolver) -> list[Finding]:
     """Credential dumping signal from Sysmon 10. One finding per (host, source process), not per event:
     legitimate and malicious tools alike open lsass many times in a row."""
     target = re.compile(cfg["target"])
@@ -465,16 +507,17 @@ def lsass_access(events: list[Event], cfg: dict[str, Any], rid: str) -> list[Fin
         src = e.app or ""
         if not mask & bit or any(a.search(src) for a in allowed):
             continue
-        groups[((e.host or "").lower(), src.lower())].append(e)
+        groups[(_host_group_key(resolver, e), src.lower())].append(e)
     out: list[Finding] = []
-    for (host, _), evs in groups.items():
+    for _, evs in groups.items():
+        host = evs[0].host or "?"
         src = evs[0].app or ""  # original casing for display and IOCs; grouping key is lower-cased
         masks = sorted({str(e.detail["granted_access"]).lower() for e in evs})
         out.append(
             _finding(
                 rid, cfg,
                 f"Process read access to lsass.exe from {src.rsplit(chr(92), 1)[-1] or '?'}",
-                f"{src or '?'} opened lsass.exe {len(evs)} time(s) on {host or '?'} with memory-read "
+                f"{src or '?'} opened lsass.exe {len(evs)} time(s) on {host} with memory-read "
                 f"access (GrantedAccess {', '.join(masks)}).",
                 evs,
                 iocs=[("process", src)] if src else [],
@@ -594,7 +637,7 @@ def _edit_distance(a: str, b: str) -> int:
 
 
 @rule("suspicious_email")
-def suspicious_email(events: list[Event], cfg: dict[str, Any], rid: str) -> list[Finding]:
+def suspicious_email(events: list[Event], cfg: dict[str, Any], rid: str, resolver: IdentityResolver) -> list[Finding]:
     out: list[Finding] = []
     for e in events:
         if e.source != "email":
@@ -620,7 +663,7 @@ def suspicious_email(events: list[Event], cfg: dict[str, Any], rid: str) -> list
 
 # ------------------------------------------------------------------- meta rules
 
-MetaRuleFn = Callable[[list[Event], dict[str, Any], str, list[Finding]], list[Finding]]
+MetaRuleFn = Callable[[list[Event], dict[str, Any], str, list[Finding], IdentityResolver], list[Finding]]
 META_RULES: dict[str, MetaRuleFn] = {}
 
 
@@ -634,7 +677,11 @@ def meta_rule(name: str) -> Callable[[MetaRuleFn], MetaRuleFn]:
 
 @meta_rule("phish_then_new_signin")
 def phish_then_new_signin(
-    events: list[Event], cfg: dict[str, Any], rid: str, findings: list[Finding]
+    events: list[Event],
+    cfg: dict[str, Any],
+    rid: str,
+    findings: list[Finding],
+    resolver: IdentityResolver,
 ) -> list[Finding]:
     """Suspicious email, then a successful sign-in from an IP the user never used before it."""
     window = timedelta(hours=cfg["window_hours"])
@@ -643,10 +690,12 @@ def phish_then_new_signin(
         if f.rule_id != "suspicious_email":
             continue
         mail = f.evidence[0]
-        key = user_key(mail.user)
+        key = _qualified_user_key(resolver, mail.user)
+        if key is None:
+            continue
         signins = [
             e for e in events
-            if e.source == "entra" and e.outcome == "success" and user_key(e.user) == key and e.ip
+            if e.source == "entra" and e.outcome == "success" and _qualified_user_key(resolver, e.user) == key and e.ip
         ]
         baseline = {e.ip for e in signins if e.ts < mail.ts}
         if not baseline:

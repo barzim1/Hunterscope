@@ -4,21 +4,33 @@ from __future__ import annotations
 
 from typing import Any
 
-from hunterscope.models import Event, Finding, host_key
+from hunterscope.identity import IdentityResolver
+from hunterscope.models import Event, Finding
 from hunterscope.sigma import RuleSet, SigmaRule
 
 SOURCE_URL = "https://github.com/SigmaHQ/sigma"
 
 
-def sigma_findings(events: list[Event], ruleset: RuleSet, cfg: dict[str, Any]) -> list[Finding]:
+def sigma_findings(
+    events: list[Event],
+    ruleset: RuleSet,
+    cfg: dict[str, Any],
+    resolver: IdentityResolver | None = None,
+) -> list[Finding]:
     """Findings are grouped by level (`sigma_high`, ...), so the score's diminishing returns apply per level and a
-    chatty rule family cannot drown the rest. Events without a retained raw record are ignored."""
+    chatty rule family cannot drown the rest. Events without a retained raw record are ignored.
+
+    Hosts are grouped by `IdentityResolver.resolve_host(e.host).key` so FQDNs in different domains (and short
+    names vs FQDNs) never collide. Unresolvable hosts stay unmerged per event so single-event detections survive."""
+    active_resolver = resolver if resolver is not None else IdentityResolver()
     groups: dict[tuple[str, str], tuple[SigmaRule, list[Event]]] = {}
     for e in events:
         if e.raw is None:
             continue
+        ident = active_resolver.resolve_host(e.host)
+        host_group = ident.key if ident.key is not None else f"unkeyed:{id(e)}"
         for rule in ruleset.match(e.raw):
-            key = (rule.id or rule.title, host_key(e.host))
+            key = (rule.id or rule.title, host_group)
             groups.setdefault(key, (rule, []))[1].append(e)
 
     out: list[Finding] = []

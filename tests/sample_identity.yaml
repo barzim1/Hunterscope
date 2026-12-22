@@ -1,0 +1,5 @@
+# The synthetic sample tenant: Windows logs DOMAIN\user, Entra/UAL log the UPN. These are explicitly the same accounts.
+identity:
+  user_aliases:
+    'CONTOSO\jkowalski': jkowalski@contoso.com
+    'CONTOSO\akowalska': akowalska@contoso.com

@@ -6,8 +6,9 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from helpers import ts
+from helpers import SAMPLE_IDENTITY, ts
 from hunterscope.cli import app
+from hunterscope.config.loader import load_rules_config
 from hunterscope.detect import run_detections
 from hunterscope.models import Event
 from hunterscope.triage import build_dossier, parse_timerange
@@ -16,6 +17,12 @@ SAMPLES = Path(__file__).resolve().parent.parent / "data" / "samples"
 runner = CliRunner()
 USER = "u@contoso.com"
 RULE = "new_sign_in_properties"
+
+
+@pytest.fixture(scope="module")
+def cfg():
+    """Overrides conftest: the sample tenant logs two account formats, declared here as the same accounts."""
+    return load_rules_config(SAMPLE_IDENTITY)
 
 
 def signin(day, country="PL", client="Browser", app="Exchange", hour=8, user=USER, ok=True, source="entra"):

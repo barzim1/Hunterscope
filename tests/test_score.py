@@ -1,6 +1,15 @@
-from helpers import cmd, signin, ts
+import pytest
+
+from helpers import SAMPLE_IDENTITY, cmd, signin, ts
+from hunterscope.config.loader import load_rules_config
 from hunterscope.detect import run_detections
 from hunterscope.score import compute_score, level_for
+
+
+@pytest.fixture(scope="module")
+def cfg():
+    """Overrides conftest: the sample tenant logs two account formats, declared here as the same accounts."""
+    return load_rules_config(SAMPLE_IDENTITY)
 
 
 def test_empty_is_info(cfg):

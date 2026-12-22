@@ -13,6 +13,7 @@ import typer
 import yaml
 from rich.console import Console
 from rich.markdown import Markdown
+from rich.markup import escape
 from rich.table import Table
 
 from hunterscope import coverage as cov
@@ -28,7 +29,7 @@ from hunterscope.llm import DEFAULT_MODEL
 from hunterscope.models import host_key, user_key
 from hunterscope.redactor import Redactor
 from hunterscope.report import render_html, render_json, render_markdown
-from hunterscope.triage import build_dossier, parse_timerange
+from hunterscope.triage import Dossier, build_dossier, parse_timerange, strip_unconfirmed
 
 app = typer.Typer(add_completion=False, no_args_is_help=True, help="HunterScope: SOC triage dossiers.")
 case_app = typer.Typer(no_args_is_help=True, help="Work with saved cases (SQLite).")
@@ -98,6 +99,19 @@ def _redactor(redactor_config: Path | None, key_env: str | None, users: list[str
     return Redactor({**load_redactor_config(redactor_config), **(overrides or {})}, key, users, hosts)
 
 
+def _known_names(d: Dossier) -> tuple[list[str], list[str]]:
+    """Short user and host names of the dossier's target, under every spelling that was selected."""
+    spellings = [strip_unconfirmed(d.target), *d.matched]
+    users = sorted({user_key(v) for v in spellings} - {""}) if d.kind == "user" else []
+    hosts = sorted({host_key(v) for v in spellings} - {""}) if d.kind == "host" else []
+    return users, hosts
+
+
+def _print_notes(d: Dossier) -> None:
+    for note in d.notes:
+        err.print(f"[yellow]Identity:[/yellow] {escape(note)}", highlight=False, soft_wrap=True)
+
+
 def _llm_redactor(redactor_config: Path | None, key_env: str | None, users: list[str], hosts: list[str]) -> Redactor:
     """Stricter than the offline default: the model gains nothing from public IPs or external addresses, and
     the company's own egress IP is public too."""
@@ -116,7 +130,7 @@ def triage(
         list[Path], typer.Option("--input", "-i", exists=True, help="JSON/NDJSON export, .eml or a directory of them (repeatable)")
     ],
     user: Annotated[str | None, typer.Option("--user", "-u", help="UPN, sAMAccountName or DOMAIN\\user")] = None,
-    host: Annotated[str | None, typer.Option("--host", "-H", help="Hostname (FQDN suffix ignored)")] = None,
+    host: Annotated[str | None, typer.Option("--host", "-H", help="FQDN, or short name if unambiguous")] = None,
     ip: Annotated[str | None, typer.Option("--ip", help="Pivot on an IP address: every account seen from it")] = None,
     timerange: Annotated[str, typer.Option("--timerange", "-t", help="e.g. 90m, 24h, 7d")] = "24h",
     anchor: Annotated[str, typer.Option(help="Window end: 'latest' (offline data), 'now' or ISO timestamp")] = "latest",
@@ -132,6 +146,8 @@ def triage(
     author: AuthorOpt = None,
     sigma: Annotated[Path | None, typer.Option(exists=True, file_okay=False,
                                                help="SigmaHQ rules (checkout or rules/windows): add Sigma findings")] = None,
+    unconfirmed: Annotated[bool, typer.Option("--unconfirmed", help="Only events logged with the bare --user/--host name "
+                                              "(no domain); identity not confirmed")] = False,
 ) -> None:
     """Build an investigation dossier for a user, a host or an IP address."""
     if sum(x is not None for x in (user, host, ip)) != 1:
@@ -141,6 +157,8 @@ def triage(
             ip = str(ipaddress.ip_address(ip.strip()))
         except ValueError as exc:
             raise typer.BadParameter(f"'{ip}' is not an IP address", param_hint="--ip") from exc
+    if unconfirmed and ip is not None:
+        raise typer.BadParameter("--unconfirmed applies to --user / --host")
     if fmt not in {"md", "json", "html"}:
         raise typer.BadParameter("--format must be md, json or html")
     try:
@@ -155,11 +173,14 @@ def triage(
     try:
         dossier = build_dossier(
             loaded.events, kind, target or "", window, cfg,
-            anchor=_resolve_anchor(anchor), skipped=loaded.skipped, sigma=ruleset,
+            anchor=_resolve_anchor(anchor), skipped=loaded.skipped, sigma=ruleset, unconfirmed=unconfirmed,
         )
     except LookupError as exc:
-        err.print(f"[red]{exc}[/red]")
+        err.print(f"[red]{escape(str(exc))}[/red]", highlight=False, soft_wrap=True)
         raise typer.Exit(2) from exc
+    except ValueError as exc:  # bad identity aliases in --config, or --unconfirmed with a qualified name
+        raise typer.BadParameter(str(exc)) from exc
+    _print_notes(dossier)
 
     renderers = {"md": lambda: render_markdown(dossier, cfg), "json": lambda: render_json(dossier),
                  "html": lambda: render_html(dossier, cfg)}
@@ -171,9 +192,12 @@ def triage(
         verb = "opened" if res.created else "updated"
         err.print(f"[cyan]Case #{res.case_id} {verb}[/cyan] ({res.new_findings} new finding(s)). "
                   f"Set outcome: hunterscope case status {res.case_id} <status> --note ...")
+        if kind != "ip":
+            err.print(f"[yellow]Cases are still keyed by short {kind} name: same-named {kind}s from different "
+                      "domains share one case. Check the case before acting on it.[/yellow]", soft_wrap=True)
 
     if redact:
-        redactor = _redactor(redactor_config, key_env, [user_key(user)] if user else [], [host_key(host)] if host else [])
+        redactor = _redactor(redactor_config, key_env, *_known_names(dossier))
         text = redactor.redact(text)
         if mapping_out:
             mapping_out.write_text(json.dumps(redactor.mapping(), indent=2), encoding="utf-8")
@@ -222,7 +246,7 @@ def explain_cmd(
         typer.Option("--log", help="Instead of terms: a raw log line or text to explain ('-' = stdin)"),
     ] = None,
     user: Annotated[str | None, typer.Option("--user", "-u", help="UPN, sAMAccountName or DOMAIN\\user")] = None,
-    host: Annotated[str | None, typer.Option("--host", "-H", help="Hostname (FQDN suffix ignored)")] = None,
+    host: Annotated[str | None, typer.Option("--host", "-H", help="FQDN, or short name if unambiguous")] = None,
     timerange: Annotated[str, typer.Option("--timerange", "-t", help="e.g. 90m, 24h, 7d")] = "24h",
     anchor: Annotated[str, typer.Option(help="Window end: 'latest' (offline data), 'now' or ISO timestamp")] = "latest",
     redact: Annotated[bool, typer.Option("--redact", help="Pseudonymize the target before output (dossier mode)")] = False,
@@ -240,6 +264,8 @@ def explain_cmd(
     mask_host: Annotated[list[str] | None, typer.Option("--mask-host", help="Short hostname to pseudonymize before sending (repeatable)")] = None,
     allow_default_redaction: Annotated[bool, typer.Option("--allow-default-redaction", help="Send even though --redactor-config is "
                                                           "not set (the default config only knows the fictional contoso.com)")] = False,
+    unconfirmed: Annotated[bool, typer.Option("--unconfirmed", help="Only events logged with the bare --user/--host name "
+                                              "(no domain); identity not confirmed")] = False,
 ) -> None:
     """Explain in plain language what an event, code, process, log line or dossier means."""
     if fmt not in {"md", "json"}:
@@ -250,8 +276,8 @@ def explain_cmd(
     dossier_mode, log_mode = bool(inputs), log is not None
     if dossier_mode and (user is None) == (host is None):
         raise typer.BadParameter("provide exactly one of --user / --host")
-    if not dossier_mode and (user or host or redact):
-        raise typer.BadParameter("--user/--host/--redact only apply together with --input")
+    if not dossier_mode and (user or host or redact or unconfirmed):
+        raise typer.BadParameter("--user/--host/--redact/--unconfirmed only apply together with --input")
     if (dry_run or mask_user or mask_host or allow_default_redaction) and not llm:
         raise typer.BadParameter("--dry-run/--mask-user/--mask-host/--allow-default-redaction only apply with --llm")
     if llm and redactor_config is None and not allow_default_redaction:
@@ -293,10 +319,12 @@ def explain_cmd(
             kind, target = ("user", user) if user else ("host", host or "")
             try:
                 dossier = build_dossier(loaded.events, kind, target, window, cfg,
-                                        anchor=_resolve_anchor(anchor), skipped=loaded.skipped)
+                                        anchor=_resolve_anchor(anchor), skipped=loaded.skipped,
+                                        unconfirmed=unconfirmed)
             except LookupError as exc:
-                err.print(f"[red]{exc}[/red]")
+                err.print(f"[red]{escape(str(exc))}[/red]", highlight=False, soft_wrap=True)
                 raise typer.Exit(2) from exc
+            _print_notes(dossier)
             explained = exp.explain_dossier(dossier, base)
             batch = []
             if llm and explained.gaps:  # only the kinds of event the base lacks, and only as ids, never raw events
@@ -314,8 +342,7 @@ def explain_cmd(
                     for label, _, x in batch:
                         text += f"### {label}\n\n" + llm_mod.render_llm_markdown(x, "####") + "\n"  # type: ignore[arg-type]
             if redact:
-                redactor = _redactor(redactor_config, key_env, [user_key(user)] if user else [],
-                                     [host_key(host)] if host else [])
+                redactor = _redactor(redactor_config, key_env, *_known_names(dossier))
                 text = redactor.redact(text)
         elif log_mode:
             raw = sys.stdin.read() if log == "-" else Path(log or "").read_text(encoding="utf-8", errors="replace")
@@ -493,7 +520,8 @@ def shift_summary(
     if redact:
         users = [t for k, t in ho.targets if k == "user"]
         hosts = [t for k, t in ho.targets if k == "host"]
-        text = _redactor(redactor_config, key_env, [user_key(u) for u in users], [host_key(h) for h in hosts]).redact(text)
+        text = _redactor(redactor_config, key_env, [user_key(strip_unconfirmed(u)) for u in users],
+                         [host_key(strip_unconfirmed(h)) for h in hosts]).redact(text)
     if output:
         output.write_text(text, encoding="utf-8")
         err.print(f"[green]Handover written to {output}[/green]")

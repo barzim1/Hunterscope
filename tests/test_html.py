@@ -6,9 +6,10 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from helpers import cmd, signin, ts
+from helpers import SAMPLE_IDENTITY, SAMPLE_INPUT, cmd, signin, ts
 from hunterscope.casestore import CaseStore
 from hunterscope.cli import app
+from hunterscope.config.loader import load_rules_config
 from hunterscope.detect import run_detections
 from hunterscope.handover import build_handover
 from hunterscope.handover import render_html as handover_html
@@ -18,6 +19,12 @@ from hunterscope.triage import Dossier, build_dossier, parse_timerange
 
 SAMPLES = Path(__file__).resolve().parent.parent / "data" / "samples"
 runner = CliRunner()
+
+
+@pytest.fixture(scope="module")
+def cfg():
+    """Overrides conftest: the sample tenant logs two account formats, declared here as the same accounts."""
+    return load_rules_config(SAMPLE_IDENTITY)
 
 
 def dossier_for(events, cfg, target="u"):
@@ -73,7 +80,7 @@ def test_timeline_truncation_notice(cfg):
 
 def test_cli_html_dossier_and_redaction(tmp_path):
     out = tmp_path / "r.html"
-    r = runner.invoke(app, ["triage", "-i", str(SAMPLES), "-u", "jkowalski", "-f", "html", "--redact", "-o", str(out)])
+    r = runner.invoke(app, ["triage", *SAMPLE_INPUT, "-u", "jkowalski", "-f", "html", "--redact", "-o", str(out)])
     assert r.exit_code == 0
     html = out.read_text(encoding="utf-8")
     for secret in ("jkowalski", "contoso", "mail-drop.test"):
@@ -83,7 +90,7 @@ def test_cli_html_dossier_and_redaction(tmp_path):
 
 
 def test_cli_html_without_output_on_non_tty_prints(tmp_path):
-    r = runner.invoke(app, ["triage", "-i", str(SAMPLES), "-u", "akowalska", "-f", "html"])
+    r = runner.invoke(app, ["triage", *SAMPLE_INPUT, "-u", "akowalska", "-f", "html"])
     assert r.exit_code == 0 and r.stdout.lstrip().lower().startswith("<!doctype html>")
 
 
@@ -109,7 +116,7 @@ def test_handover_html_sections_chips_and_escaping(store, loaded, cfg):
 
 def test_cli_handover_html(tmp_path):
     db = ["--db", str(tmp_path / "c.db"), "--author", "anna"]
-    runner.invoke(app, ["triage", "-i", str(SAMPLES), "-u", "jkowalski", "--save", *db])
+    runner.invoke(app, ["triage", *SAMPLE_INPUT, "-u", "jkowalski", "--save", *db])
     out = tmp_path / "h.html"
     r = runner.invoke(app, ["shift-summary", "-f", "html", "-o", str(out), *db])
     assert r.exit_code == 0 and "Shift handover" in out.read_text(encoding="utf-8")
@@ -120,5 +127,5 @@ def test_cli_handover_html(tmp_path):
 
 
 def test_format_validation():
-    assert runner.invoke(app, ["triage", "-i", str(SAMPLES), "-u", "jkowalski", "-f", "pdf"]).exit_code != 0
+    assert runner.invoke(app, ["triage", *SAMPLE_INPUT, "-u", "jkowalski", "-f", "pdf"]).exit_code != 0
     assert runner.invoke(app, ["shift-summary", "-f", "pdf", "--db", ":memory:"]).exit_code != 0

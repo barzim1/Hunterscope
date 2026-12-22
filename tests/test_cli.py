@@ -1,13 +1,12 @@
 import json
-from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
+from helpers import SAMPLE_INPUT
 from hunterscope.cli import app
 
-SAMPLES = Path(__file__).resolve().parent.parent / "data" / "samples"
-ARGS = ["-i", str(SAMPLES)]
+ARGS = SAMPLE_INPUT
 runner = CliRunner()
 
 

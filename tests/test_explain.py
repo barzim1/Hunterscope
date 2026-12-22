@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from helpers import cmd, signin, ts
+from helpers import SAMPLE_IDENTITY, SAMPLE_INPUT, cmd, signin, ts
 from hunterscope.cli import app
 from hunterscope.config.loader import load_knowledge, load_rules_config
 from hunterscope.explain import (
@@ -20,6 +20,12 @@ from hunterscope.triage import build_dossier, parse_timerange
 
 SAMPLES = Path(__file__).resolve().parent.parent / "data" / "samples"
 runner = CliRunner()
+
+
+@pytest.fixture(scope="module")
+def cfg():
+    """Overrides conftest: the sample tenant logs two account formats, declared here as the same accounts."""
+    return load_rules_config(SAMPLE_IDENTITY)
 
 
 @pytest.fixture(scope="module")
@@ -208,16 +214,16 @@ def test_cli_lookup_json():
 
 
 def test_cli_dossier_mode_explains_findings():
-    r = runner.invoke(app, ["explain", "-i", str(SAMPLES), "-u", "jkowalski", "-t", "7d"])
+    r = runner.invoke(app, ["explain", *SAMPLE_INPUT, "-u", "jkowalski", "-t", "7d"])
     assert r.exit_code == 0
     for needle in ("Reguła impossible_travel", "Reguła mfa_fatigue", "500121", "New-InboxRule", "Co sprawdzić"):
         assert needle in r.stdout
 
 
 def test_cli_dossier_redaction_hides_the_target():
-    plain = runner.invoke(app, ["explain", "-i", str(SAMPLES), "-u", "jkowalski"])
+    plain = runner.invoke(app, ["explain", *SAMPLE_INPUT, "-u", "jkowalski"])
     assert "jkowalski" in plain.stdout
-    red = runner.invoke(app, ["explain", "-i", str(SAMPLES), "-u", "jkowalski", "--redact"])
+    red = runner.invoke(app, ["explain", *SAMPLE_INPUT, "-u", "jkowalski", "--redact"])
     assert "jkowalski" not in red.stdout.lower() and "USER_A" in red.stdout
 
 
@@ -227,7 +233,7 @@ def test_cli_dossier_unknown_target_is_exit_2():
 
 @pytest.mark.parametrize("args", [
     [],                                                     # nothing to do
-    ["4688", "-i", str(SAMPLES), "-u", "jkowalski"],        # both modes
+    ["4688", *SAMPLE_INPUT, "-u", "jkowalski"],        # both modes
     ["-i", str(SAMPLES)],                                   # dossier mode without a target
     ["-i", str(SAMPLES), "-u", "a", "-H", "b"],             # two targets
     ["4688", "-u", "jkowalski"],                            # target without --input

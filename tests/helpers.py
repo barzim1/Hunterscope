@@ -1,6 +1,12 @@
 from datetime import datetime, timezone
+from pathlib import Path
 
 from hunterscope.models import Event
+
+SAMPLES = Path(__file__).resolve().parent.parent / "data" / "samples"
+SAMPLE_IDENTITY = Path(__file__).resolve().parent / "sample_identity.yaml"
+# CLI arguments to triage the sample data with its identity aliases declared
+SAMPLE_INPUT = ["-i", str(SAMPLES), "--config", str(SAMPLE_IDENTITY)]
 
 
 def ts(day: int, hh: int, mm: int, ss: int = 0) -> datetime:

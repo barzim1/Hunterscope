@@ -6,8 +6,9 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from helpers import signin, ts
+from helpers import SAMPLE_IDENTITY, signin, ts
 from hunterscope.cli import app
+from hunterscope.config.loader import load_rules_config
 from hunterscope.detect import run_detections
 from hunterscope.models import Event
 from hunterscope.triage import build_dossier, parse_timerange
@@ -15,6 +16,12 @@ from hunterscope.triage import build_dossier, parse_timerange
 SAMPLES = Path(__file__).resolve().parent.parent / "data" / "samples"
 runner = CliRunner()
 SPRAY = "203.0.113.77"
+
+
+@pytest.fixture(scope="module")
+def cfg():
+    """Overrides conftest: the sample tenant logs two account formats, declared here as the same accounts."""
+    return load_rules_config(SAMPLE_IDENTITY)
 
 
 def spray_events(n=6, ip=SPRAY, start=(2, 3, 0), step=2):

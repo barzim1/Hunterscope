@@ -6,7 +6,7 @@ import pytest
 import yaml
 from typer.testing import CliRunner
 
-from helpers import ts
+from helpers import SAMPLE_INPUT, ts
 from hunterscope import coverage as cov
 from hunterscope import sigma_bench as sb
 from hunterscope.cli import app
@@ -152,7 +152,7 @@ def test_cli_sigma_adds_findings_for_the_sample_host(rules_dir):
 
 
 def test_cli_sigma_leaves_the_benign_user_quiet(rules_dir):
-    r = runner.invoke(app, ["triage", "-i", str(SAMPLES), "-u", "akowalska", "-f", "json", "--sigma", str(rules_dir)])
+    r = runner.invoke(app, ["triage", *SAMPLE_INPUT, "-u", "akowalska", "-f", "json", "--sigma", str(rules_dir)])
     data = json.loads(r.stdout[r.stdout.index("{"):])
     assert r.exit_code == 0 and data["findings"] == [] and data["score"]["total"] == 0
 

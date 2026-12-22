@@ -118,13 +118,14 @@ def test_cli_llm_and_dry_run_mask_ipv6_even_when_config_keeps_public_ips(tmp_pat
     assert "IP_1" in system
     for secret in ("2001:0db8", "2001:db8::1", "fe80::9", "corp0", "192.0.2.10"):
         assert secret not in (system + user).lower()
-    assert user.count("IP_1") == 2
+    assert "alert src=[IP_1]:8443 dst=INTERNAL_IP_1 alt=IP_1 mapped=IP_2" in user
 
     dry = runner.invoke(app, ["explain", "--log", _log_file(tmp_path, log), "--llm", "--dry-run",
                               "--redactor-config", cfg_file])
     assert dry.exit_code == 0
     for secret in ("2001:0db8", "2001:db8::1", "fe80::9", "corp0", "192.0.2.10"):
         assert secret not in dry.stdout.lower()
+    assert "alert src=[IP_1]:8443 dst=INTERNAL_IP_1 alt=IP_1 mapped=IP_2" in dry.stdout
 
 
 def test_closing_tag_in_log_cannot_end_the_fence(kb, strict_redactor):

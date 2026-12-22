@@ -333,15 +333,49 @@ see *why* a user has 73/100.
 
 ## Redaction
 
-Single-pass, deterministic pseudonyms (`USER_A`, `INTERNAL_IP_1`, `HOST_2`); the same entity always gets the same
-label, so the story stays readable. PESEL is matched only when the checksum is valid. With `--key-env VAR`
+Single-pass, deterministic pseudonyms (`USER_A`, `IP_1`, `INTERNAL_IP_1`, `HOST_2`); the same entity always gets
+the same label, so the story stays readable. PESEL is matched only when the checksum is valid. With `--key-env VAR`
 labels become HMAC-SHA256 tags: stable across runs and not reversible by brute-forcing small spaces (IPv4, PESEL).
 `--mapping-out` writes label -> original and **contains the sensitive data**; keep it out of tickets.
 
-Link URLs are kept as IOCs (like public IPs), but external *addresses* are masked.
-Known limits: free-text names ("Jan Kowalski") are not detected; unknown short hostnames are not detected
-(FQDNs are); public IPs are kept by default because they are IOCs, set `keep_public_ips: false`
-(`--redactor-config`) before sharing outside the SOC. Your company's egress IP is public too.
+### IPv4, IPv6, and canonicalization
+
+Both IPv4 and IPv6 addresses are matched in plain, uppercase/lowercase, expanded/compressed, bracketed
+(`[2001:db8::1]:443`), zone-ID (`fe80::1%eth0`), embedded-IPv4 (`::ffff:10.0.0.1`), and defanged
+(`[.]`, `[:]`, `[::]`) forms. Before classification and pseudonymization, each matched address is canonicalized
+so different representations of the same IP receive the same label (for example `2001:0DB8::0001`,
+`2001:db8::1`, and `2001[:]db8[::]1` all map to one pseudonym; `::ffff:10.20.4.15`, `::ffff:0a14:040f`,
+`010.020.004.015`, `10[.]20[.]4[.]15`, and `10.20.4.15` all map to the same `INTERNAL_IP_*`).
+
+Default `internal_networks` (in `netutil.py` and `config/redactor.yaml`) covers:
+- IPv4: `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10` (CGNAT), `127.0.0.0/8`, `169.254.0.0/16` (link-local),
+  `172.16.0.0/12`, `192.168.0.0/16`, `224.0.0.0/4` (multicast), `255.255.255.255/32` (broadcast).
+- IPv6: `::/128`, `::1/128`, `fc00::/7` (ULA), `fe80::/10` (link-local), `ff00::/8` (multicast).
+- IPv4-mapped IPv6 (`::ffff:0:0/96`) is unwrapped to IPv4 before classification.
+
+Documentation ranges (RFC 5737 `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24` and RFC 3849 `2001:db8::/32`)
+are deliberately **not** classified as internal so synthetic sample IOCs behave like public addresses.
+
+### Known limits
+
+- Free-text names ("Jan Kowalski") and unknown short hostnames are not detected (FQDNs are). With `--llm`, use
+  `--mask-user` and `--mask-host` and review `--dry-run`.
+- Public IPv4 and IPv6 addresses are kept by default because they are IOCs; set `keep_public_ips: false`
+  (`--redactor-config`) before sharing outside the SOC. Your company's egress IP is public too.
+  `explain --llm` always overrides this to `keep_public_ips: false` and `keep_external_emails: false`.
+- Link URLs are kept as IOCs (literal IPv4/IPv6 inside URLs are still masked when applicable), while external
+  email *addresses* are masked by default.
+- Zero-padded IPv4 octets (e.g. `010.020.004.015`) are interpreted as decimal, not octal. Legacy octal/hex/integer
+  IP encodings (`012.0.0.1` meaning `10.0.0.1`, `0x0a000001`, `167772161`) are not converted or detected.
+- IPv6 transition prefixes (`6to4` `2002::/16`, `Teredo` `2001::/32`, NAT64 `64:ff9b::/96`) and deprecated
+  IPv4-compatible addresses (`::a.b.c.d`) are not unwrapped into embedded IPv4 addresses.
+- Stripping `%zone` IDs merges e.g. `fe80::1%eth0` and `fe80::1%wlan0` into one `INTERNAL_IP_*` pseudonym so
+  interface names cannot leak, at the cost of interface distinction.
+- Malformed IPv6 tokens (`1:2:3:4:5:6:7:8:9`, `2001:db8:::1`, `fe80::1::2`) are left untouched. Ambiguous
+  `hex::hex` or `hex::` code tokens (e.g. `dead::beef`, `a::b`, `def::`) match as valid IPv6, and a hex-only prefix
+  before `:` (e.g. `cafe:2001:db8:1:2:3:4:5:6`) is treated as a malformed continuation and left untouched.
+- Overriding `internal_networks` in a custom `--redactor-config` replaces the default list instead of extending it;
+  include every default range you still want classified as internal.
 
 ## Data
 

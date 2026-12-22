@@ -1,5 +1,20 @@
 # Anonymizer configuration. Override any key with --redactor-config.
-internal_networks: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+# Note: overriding internal_networks replaces this list; include every default range you want kept.
+internal_networks:
+  - "0.0.0.0/8"
+  - "10.0.0.0/8"
+  - "100.64.0.0/10"
+  - "127.0.0.0/8"
+  - "169.254.0.0/16"
+  - "172.16.0.0/12"
+  - "192.168.0.0/16"
+  - "224.0.0.0/4"
+  - "255.255.255.255/32"
+  - "::/128"
+  - "::1/128"
+  - "fc00::/7"
+  - "fe80::/10"
+  - "ff00::/8"
 internal_domains: [contoso.com, contoso.local]
 netbios_domains: [CONTOSO]
 keep_public_ips: true         # attacker IPs are IOCs; set false when sharing outside the SOC

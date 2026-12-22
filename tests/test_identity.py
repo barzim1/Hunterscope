@@ -62,16 +62,20 @@ def test_explicit_domain_and_user_aliases_merge_safely():
     r = IdentityResolver(
         domain_aliases={"CONTOSO": "contoso.com", "contoso.local": "contoso.com"},
         user_aliases={
+            "CONTOSO\\jkowalski": "jkowalski@contoso.com",
             "jan.kowalski@contoso.com": "jkowalski@contoso.com",
+            "CONTOSO\\jan.kowalski": "jkowalski@contoso.com",
             "jkowalski": "jkowalski@contoso.com",
         },
     )
 
     assert r.same_user("CONTOSO\\JKowalski", "jkowalski@contoso.com")
+    assert r.same_user("contoso.com\\JKowalski", "jkowalski@contoso.com")
     assert r.same_user("jkowalski@contoso.local", "jkowalski@contoso.com")
     assert r.same_user("CONTOSO\\jan.kowalski", "jkowalski@contoso.com")
     assert r.same_user("jkowalski", "jkowalski@contoso.com")
     assert r.resolve_user("CONTOSO\\jan.kowalski").alias_applied
+    assert r.resolve_user("CONTOSO\\jan.kowalski").canonical == "jkowalski@contoso.com"
     assert r.resolve_user("jkowalski").is_qualified
 
     # Unaliased domain and subdomains must still stay separate
@@ -79,16 +83,40 @@ def test_explicit_domain_and_user_aliases_merge_safely():
     assert not r.same_user("jkowalski@sub.contoso.local", "jkowalski@sub.contoso.com")
 
 
-def test_dns_domain_in_downlevel_form_matches_upn_same_domain():
-    r = IdentityResolver()
-    assert r.same_user("contoso.com\\JKowalski", "jkowalski@contoso.com")
+def test_downlevel_and_upn_do_not_merge_without_explicit_user_alias():
+    r = IdentityResolver(domain_aliases={"CONTOSO": "contoso.com"})
+    assert not r.same_user("contoso.com\\JKowalski", "jkowalski@contoso.com")
+    assert not r.same_user("CONTOSO\\JKowalski", "jkowalski@contoso.com")
+    assert r.same_user("CONTOSO\\JKowalski", "contoso.com\\jkowalski")
     assert not r.same_user("fabrikam.com\\jkowalski", "jkowalski@contoso.com")
+
+
+def test_unqualified_identities_never_match_by_short_name_alone():
+    r = IdentityResolver()
+    assert not r.same_user("jkowalski", "jkowalski")
+    assert not r.same_user("JKowalski", "jkowalski")
+    assert not r.same_host("srv-db01", "srv-db01")
+    assert not r.same_host("SRV-DB01", "srv-db01")
+
+
+def test_aliases_cannot_target_unqualified_identities():
+    with pytest.raises(ValueError, match="user alias target must be qualified"):
+        IdentityResolver(user_aliases={"alice@contoso.com": "alice", "bob@fabrikam.com": "alice"})
+    with pytest.raises(ValueError, match="host alias target must be qualified"):
+        IdentityResolver(host_aliases={"db01.contoso.com": "db01", "db01.fabrikam.com": "db01"})
+    with pytest.raises(ValueError, match="user alias target must be qualified"):
+        IdentityResolver(user_aliases={"a": "b"})
+    with pytest.raises(ValueError, match="host alias target must be qualified"):
+        IdentityResolver(host_aliases={"h1": "h2"})
 
 
 def test_multi_hop_aliases_resolve_transitively():
     r = IdentityResolver(
         domain_aliases={"OLD": "MID", "mid": "contoso.com"},
-        user_aliases={"old.name@contoso.com": "mid.name@contoso.com", "mid.name@contoso.com": "jkowalski@contoso.com"},
+        user_aliases={
+            "OLD\\old.name": "mid.name@contoso.com",
+            "mid.name@contoso.com": "jkowalski@contoso.com",
+        },
         host_aliases={"old-srv": "mid-srv.contoso.com", "mid-srv.contoso.com": "srv-db01.contoso.com"},
     )
     assert r.same_user("OLD\\old.name", "jkowalski@contoso.com")
@@ -237,8 +265,11 @@ def test_no_global_state_and_immutability():
     user_cfg["bob"] = "bob@other.com"
     host_cfg["web"] = "web.other.com"
 
-    assert r1.same_user("CONTOSO\\jkowalski", "jkowalski@contoso.com")
-    assert not r2.same_user("CONTOSO\\jkowalski", "jkowalski@contoso.com")
+    assert r1.same_user("CONTOSO\\jkowalski", "contoso.com\\jkowalski")
+    assert r1.same_user("jkowalski", "jkowalski@contoso.com")
+    assert not r1.same_user("CONTOSO\\jkowalski", "jkowalski@contoso.com")
+    assert not r2.same_user("CONTOSO\\jkowalski", "contoso.com\\jkowalski")
+    assert not r2.same_user("jkowalski", "jkowalski@contoso.com")
     assert not r1.same_user("bob", "bob@other.com")
     assert not r1.same_host("web", "web.other.com")
 

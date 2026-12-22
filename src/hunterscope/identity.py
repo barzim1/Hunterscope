@@ -122,7 +122,7 @@ class UserIdentity:
             return None
         if self.domain is None:
             return self.name
-        if self.domain_kind == "dns":
+        if self.format == "upn":
             return f"{self.name}@{self.domain}"
         return f"{self.domain}\\{self.name}"
 
@@ -198,7 +198,7 @@ def _parse_user_base(value: str | None, domain_aliases: Mapping[str, str]) -> Us
         if name is None or dom_norm is None:
             return UserIdentity(raw, None, None, None, "unknown", None, "invalid", reason="malformed UPN")
         domain, kind, aliased = _resolve_domain(dom_norm, domain_aliases)
-        key = f"user:dns:{name}@{domain}" if kind == "dns" else f"user:netbios:{domain}\\{name}"
+        key = f"user:upn:{name}@{domain}"
         return UserIdentity(raw, name, domain, kind, "upn", key, "resolved", alias_applied=aliased)
 
     if has_bs:
@@ -210,7 +210,7 @@ def _parse_user_base(value: str | None, domain_aliases: Mapping[str, str]) -> Us
         if name is None or dom_norm is None:
             return UserIdentity(raw, None, None, None, "unknown", None, "invalid", reason="malformed DOMAIN\\user")
         domain, kind, aliased = _resolve_domain(dom_norm, domain_aliases)
-        key = f"user:dns:{name}@{domain}" if kind == "dns" else f"user:netbios:{domain}\\{name}"
+        key = f"user:downlevel:{domain}\\{name}"
         return UserIdentity(raw, name, domain, kind, "downlevel", key, "resolved", alias_applied=aliased)
 
     name = _normalize_user_part(s)
@@ -268,6 +268,8 @@ class IdentityResolver:
             dst = _parse_user_base(dst_raw, self._domain_aliases)
             if src.key is None or dst.key is None:
                 raise ValueError(f"invalid user alias entry: {src_raw!r} -> {dst_raw!r}")
+            if not dst.is_qualified:
+                raise ValueError(f"user alias target must be qualified: {src_raw!r} -> {dst_raw!r}")
             if src.key in user_map and user_map[src.key] != dst.key:
                 raise ValueError(f"conflicting user alias for '{src.key}': '{user_map[src.key]}' vs '{dst.key}'")
             user_map[src.key] = dst.key
@@ -282,6 +284,8 @@ class IdentityResolver:
             dst = _parse_host_base(dst_raw, self._domain_aliases)
             if src.key is None or dst.key is None:
                 raise ValueError(f"invalid host alias entry: {src_raw!r} -> {dst_raw!r}")
+            if not dst.is_qualified:
+                raise ValueError(f"host alias target must be qualified: {src_raw!r} -> {dst_raw!r}")
             if src.key in host_map and host_map[src.key] != dst.key:
                 raise ValueError(f"conflicting host alias for '{src.key}': '{host_map[src.key]}' vs '{dst.key}'")
             host_map[src.key] = dst.key
@@ -323,7 +327,7 @@ class IdentityResolver:
             name=target.name,
             domain=target.domain,
             domain_kind=target.domain_kind,
-            format=base.format,
+            format=target.format,
             key=target.key,
             status=target.status,
             alias_applied=True,
@@ -341,7 +345,7 @@ class IdentityResolver:
             raw=base.raw,
             name=target.name,
             domain=target.domain,
-            format=base.format,
+            format=target.format,
             key=target.key,
             status=target.status,
             alias_applied=True,
@@ -350,9 +354,9 @@ class IdentityResolver:
     def same_user(self, left: str | None, right: str | None) -> bool:
         a = self.resolve_user(left)
         b = self.resolve_user(right)
-        return a.key is not None and b.key is not None and a.key == b.key
+        return a.is_qualified and b.is_qualified and a.key is not None and a.key == b.key
 
     def same_host(self, left: str | None, right: str | None) -> bool:
         a = self.resolve_host(left)
         b = self.resolve_host(right)
-        return a.key is not None and b.key is not None and a.key == b.key
+        return a.is_qualified and b.is_qualified and a.key is not None and a.key == b.key

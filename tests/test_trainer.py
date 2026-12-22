@@ -190,7 +190,7 @@ def test_office_egress_address_is_not_a_constant_and_has_a_ti_record():
 def test_scenarios_do_not_hardcode_ranges():
     root = Path(__file__).resolve().parent.parent / "src" / "hunterscope" / "trainer" / "scenarios"
     for f in root.glob("*.py"):
-        assert not re.search(r"\b(192\.0\.2|198\.51\.100|203\.0\.113|198\.1[89])\.\d", f.read_text()), f.name
+        assert not re.search(r"\b(192\.0\.2|198\.51\.100|203\.0\.113|198\.1[89])\.\d", f.read_text(encoding="utf-8")), f.name
 
 
 def test_attacker_infrastructure_comes_in_three_shapes():

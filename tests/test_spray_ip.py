@@ -188,7 +188,7 @@ def test_cli_ip_pivot_json_and_html(tmp_path):
     assert any(f["rule_id"] == "password_spray_ip" for f in data["findings"])
     out = tmp_path / "ip.html"
     r = runner.invoke(app, ["triage", "-i", str(SAMPLES), "--ip", SPRAY, "-f", "html", "-o", str(out)])
-    html = out.read_text()
+    html = out.read_text(encoding="utf-8")
     assert r.exit_code == 0 and "Accounts seen from this IP" in html and "sdabrowski@contoso.com" in html
     assert "<script" not in html.lower()
 
